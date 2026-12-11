@@ -24,8 +24,8 @@ concurrency:
 env:
   PRESET: ${{ inputs.preset || 'release' }}
   NG_REF: ${{ inputs.ng_ref || 'v7.5.4' }}
-  # Keep vcpkg's package cache inside the workspace so actions/cache can hold it.
   VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-cache,readwrite
+  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   build:
@@ -46,11 +46,55 @@ jobs:
         with:
           arch: x64
 
+      # The vcpkg checkout and its bootstrap are the same every run: cache the
+      # whole tool so a build starts with vcpkg ready instead of cloning it again.
+      - name: Cache vcpkg tool
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg
+          key: vcpkg-tool-${{ runner.os }}-v2
+
+      - name: Set up vcpkg
+        run: |
+          if (-not (Test-Path C:\vcpkg\vcpkg.exe)) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git C:\vcpkg
+            C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          }
+          "VCPKG_ROOT=C:\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force C:\vcpkg-cache | Out-Null
+
+      # downloads/ holds the port sources, vcpkg-cache/ the built packages: with
+      # both warm, no port is compiled from source and the run is all project.
+      - name: Restore vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg\downloads
+            C:\vcpkg-cache
+          key: vcpkg-pkgs-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-pkgs-${{ runner.os }}-
+
+      # A clean checkout would recompile all 114 translation units on every run.
+      # sccache keeps the objects between runs, so a header change recompiles the
+      # files that include it and nothing else.
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
       # CMakeLists.txt requires a NG checkout in the project root, extern/, or
       # CommonLibSSEPath. 7.x is what this project targets; master is 20.x and
       # has diverged, so the tag is pinned (override with the ng_ref input).
+      - name: Cache CommonLibSSE-NG
+        uses: actions/cache@v4
+        with:
+          path: CommonLibSSE-NG
+          key: ng-${{ env.NG_REF }}
+
       - name: Clone CommonLibSSE-NG ${{ env.NG_REF }}
-        run: git clone --depth 1 --branch $env:NG_REF https://github.com/alandtse/CommonLibSSE-NG.git
+        run: |
+          if (-not (Test-Path CommonLibSSE-NG)) {
+            git clone --depth 1 --branch $env:NG_REF https://github.com/alandtse/CommonLibSSE-NG.git CommonLibSSE-NG
+          }
 
       # CMakePresets.json points VCPKG_OVERLAY_TRIPLETS at ${sourceDir}/cmake,
       # which is not tracked (git cannot store an empty folder). Create it so a
@@ -58,28 +102,14 @@ jobs:
       - name: Create triplet overlay directory
         run: New-Item -ItemType Directory -Force cmake | Out-Null
 
-      - name: Set up vcpkg
-        run: |
-          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
-          C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
-          "VCPKG_ROOT=C:\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          New-Item -ItemType Directory -Force C:\vcpkg-cache | Out-Null
-
-      - name: Restore vcpkg cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            C:\vcpkg\downloads
-            C:\vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
-          restore-keys: |
-            vcpkg-${{ runner.os }}-
-
       - name: Configure (${{ env.PRESET }})
-        run: cmake --preset $env:PRESET
+        run: cmake --preset $env:PRESET -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build (${{ env.PRESET }})
         run: cmake --build "build/$env:PRESET" --parallel
+
+      - name: sccache stats
+        run: sccache --show-stats
 
       - name: List output
         run: |

@@ -1822,6 +1822,15 @@ void MinimapRenderer::DrawGlance(const NavigationFrame& f, float a_alpha) {
     const float posX = std::clamp(static_cast<float>(settings->navGlancePosX), bandRing, maxX);
     const float posY = std::clamp(static_cast<float>(settings->navGlancePosY), bandRing, maxY);
     const ImVec2 center(posX + kGlanceRadius, posY + kGlanceRadius);
+    // Where the radar is, for WebUIGate: a web UI view hides the radar only when
+    // its box actually covers this one. Stays at the last drawn position while
+    // the gate hides the radar, which is the position it will come back to.
+    GlanceBounds::radarX0.store(static_cast<int>(std::floor(posX - bandRing)));
+    GlanceBounds::radarY0.store(static_cast<int>(std::floor(posY - bandRing)));
+    GlanceBounds::radarX1.store(static_cast<int>(std::ceil(posX + 2.0f * kGlanceRadius + bandRing)));
+    GlanceBounds::radarY1.store(static_cast<int>(std::ceil(posY + 2.0f * kGlanceRadius + bandRing)));
+    GlanceBounds::frameW.store(static_cast<int>(disp.x));
+    GlanceBounds::frameH.store(static_cast<int>(disp.y));
 
     const float kGlanceSquareRounding = UIScale::Px(10.0f);
     const float halfSize = kGlanceRadius;

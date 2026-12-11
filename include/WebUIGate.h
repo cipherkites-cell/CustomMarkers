@@ -20,6 +20,10 @@
 //    click-through HUD view, 440x1000 at the top right, shown for a whole match.
 //    "Is an interactive page up?" answers no between hands; "is the radar
 //    covered?" answers yes, every time.
+//  - A fullscreen view is the one place the box tells nothing: the announcer and
+//    the purse are fullscreen and draw a single banner in a corner. There the
+//    click-through flag is the only honest signal, so a fullscreen view counts
+//    as covering only when it is interactive.
 //  - Prisma exposes no geometry at all, so it keeps the focus signal alone.
 
 #include <Windows.h>
@@ -76,6 +80,12 @@ namespace WebUIGate {
         // True when the view's box, in normalised screen space, overlaps the
         // radar's box widened by kCoverMargin.
         inline bool CoversRadar(const MAGELIGHT_API::ViewDesc& a_desc, int a_w, int a_h) {
+            // A fullscreen view reports the whole backbuffer whether or not its
+            // page fills it: the announcer and the purse are fullscreen and draw
+            // one banner in a corner. clickThrough is what separates those from
+            // a page that really takes the screen, so trust it only here.
+            if (a_desc.fullscreen) return !a_desc.clickThrough;
+
             const int rx0 = GlanceBounds::radarX0.load(std::memory_order_relaxed);
             const int ry0 = GlanceBounds::radarY0.load(std::memory_order_relaxed);
             const int rx1 = GlanceBounds::radarX1.load(std::memory_order_relaxed);
@@ -87,30 +97,29 @@ namespace WebUIGate {
                 return false;
             }
 
-            float x0 = 0.0f, y0 = 0.0f, x1 = 1.0f, y1 = 1.0f;
-            if (!a_desc.fullscreen) {
-                const float w = static_cast<float>(a_desc.w);
-                const float h = static_cast<float>(a_desc.h);
-                const float x = static_cast<float>(a_desc.x);
-                const float y = static_cast<float>(a_desc.y);
-                switch (a_desc.anchor) {
-                    case MAGELIGHT_API::Anchor::TopLeft:
-                        x0 = x;         y0 = y;         x1 = x + w;     y1 = y + h;
-                        break;
-                    case MAGELIGHT_API::Anchor::TopRight:
-                        x1 = static_cast<float>(a_w) - x;   x0 = x1 - w;    y0 = y;         y1 = y + h;
-                        break;
-                    case MAGELIGHT_API::Anchor::BottomLeft:
-                        x0 = x;         y1 = static_cast<float>(a_h) - y;   y0 = y1 - h;    x1 = x + w;
-                        break;
-                    default:   // BottomRight
-                        x1 = static_cast<float>(a_w) - x;   x0 = x1 - w;    y1 = static_cast<float>(a_h) - y;   y0 = y1 - h;
-                        break;
-                }
-                const float invW = 1.0f / static_cast<float>(a_w);
-                const float invH = 1.0f / static_cast<float>(a_h);
-                x0 *= invW; x1 *= invW; y0 *= invH; y1 *= invH;
+            const float w = static_cast<float>(a_desc.w);
+            const float h = static_cast<float>(a_desc.h);
+            const float x = static_cast<float>(a_desc.x);
+            const float y = static_cast<float>(a_desc.y);
+
+            float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+            switch (a_desc.anchor) {
+                case MAGELIGHT_API::Anchor::TopLeft:
+                    x0 = x;         y0 = y;         x1 = x + w;     y1 = y + h;
+                    break;
+                case MAGELIGHT_API::Anchor::TopRight:
+                    x1 = static_cast<float>(a_w) - x;   x0 = x1 - w;    y0 = y;         y1 = y + h;
+                    break;
+                case MAGELIGHT_API::Anchor::BottomLeft:
+                    x0 = x;         y1 = static_cast<float>(a_h) - y;   y0 = y1 - h;    x1 = x + w;
+                    break;
+                default:   // BottomRight
+                    x1 = static_cast<float>(a_w) - x;   x0 = x1 - w;    y1 = static_cast<float>(a_h) - y;   y0 = y1 - h;
+                    break;
             }
+            const float invW = 1.0f / static_cast<float>(a_w);
+            const float invH = 1.0f / static_cast<float>(a_h);
+            x0 *= invW; x1 *= invW; y0 *= invH; y1 *= invH;
 
             const float nx0 = static_cast<float>(rx0) / static_cast<float>(fw) - kCoverMargin;
             const float ny0 = static_cast<float>(ry0) / static_cast<float>(fh) - kCoverMargin;

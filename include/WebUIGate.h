@@ -8,25 +8,30 @@
 // runtime through the factories they export, and a missing DLL simply reports
 // "no page open".
 //
-// Both hosts expose an *input* signal, not a visibility one:
-//   - Prisma UI: HasAnyActiveFocus(). Views are handled per id, and only the mod
-//     that created a view knows its id, so a third party cannot ask "is this one
-//     on screen".
-//   - Magelight UI: IsUIModeActive()/GetUIModeOwner(). Same shape: v4 can
-//     enumerate its own views, and its events go to the owning mod only.
-// So a page that animates (dealing cards, a scripted transition) releases the
-// signal while its pixels stay on screen. Rather than guess a duration, the gate
-// treats "the game is paused" as the page still being up: the host pauses the
-// world for the page, and an animation inside that page does not unpause it. The
-// short kDebounce exists only to absorb a single frame of input hand-off noise.
+// Neither host publishes "is any page on screen"; both only report input. A page
+// may hand input back while its pixels stay up (Magelight's ExitUIMode drops the
+// mode WITHOUT hiding; Prisma's Unfocus does the same to a view), and the log
+// from Skygwent shows exactly that: uiMode flips off for a few seconds between
+// hands while the parchment stays on screen and the game never pauses.
+//
+// So the gate uses three inputs, in order of precision:
+//   1. Cross-mod view visibility. Magelight 0.9.1+ multicasts its UI-mode exit
+//      callback, so we learn the ViewId of whichever mod released the mode, and
+//      v4's GetViewInfo reports that view's current visibility. This is the only
+//      signal that actually answers "is the page still drawn".
+//   2. Game paused. Covers hosts that pause the world for the page.
+//   3. A short debounce, so a single frame of input hand-off does not flash the
+//      radar. A hard cap stops any of the above from hiding it forever.
 
 #include <Windows.h>
 #include <winver.h>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 
 #include <RE/Skyrim.h>
+#include <SKSE/API.h>
 
 #include "MagelightUI_API.h"
 #include "PrismaUI_API.h"
@@ -37,13 +42,100 @@
 
 namespace WebUIGate {
 
-    // Absorbs one frame of input hand-off noise between the host and the game.
-    // This is not the mechanism that keeps the gate shut during an animation.
+    // Absorbs one frame of input hand-off noise between host and game.
     inline constexpr auto kDebounce = std::chrono::milliseconds(200);
+
+    // Safety valve: nothing may hide the radar for longer than this without a
+    // live input signal, whatever a host claims about visibility.
+    inline constexpr auto kHardCap = std::chrono::seconds(20);
 
     namespace detail {
 
         enum class Probe : std::uint8_t { Unknown, Ready, Disabled };
+
+        // ── Magelight cross-mod view visibility ──────────────────────────────
+        // Written from the game thread (exit callback, SKSE task), read from the
+        // render thread.
+        inline std::atomic<std::uint64_t> g_exitedView{ 0 };
+        inline std::atomic<bool> g_exitedViewVisible{ false };
+        inline std::atomic<bool> g_queryInFlight{ false };
+        inline std::atomic<bool> g_queryRefused{ false };
+
+        inline const MAGELIGHT_API::MagelightApi4* Api4();
+        inline void ProbeExitedView(std::uint64_t a_view, bool a_announce);
+
+        inline void OnUIModeExit(std::uint64_t a_view) {
+            g_exitedView.store(a_view, std::memory_order_relaxed);
+            g_exitedViewVisible.store(false, std::memory_order_relaxed);
+            // Called on the game thread: a free place to ask once, and log the
+            // answer, so a refusal is diagnosed instead of guessed at.
+            ProbeExitedView(a_view, true);
+        }
+
+        inline const MAGELIGHT_API::MagelightApi4* Api4() {
+            static const auto* api = []() -> const MAGELIGHT_API::MagelightApi4* {
+                const auto* raw = reinterpret_cast<const MAGELIGHT_API::MagelightApi4*>(
+                    MAGELIGHT_API::RequestApiRaw(MAGELIGHT_API::kApiVersion4));
+                if (!raw) {
+                    logger::info("[WebUI] Magelight v4 API unavailable; cross-mod view visibility off");
+                    return nullptr;
+                }
+                // 0.9.1+ multicast: every registered plugin hears every exit,
+                // with the ViewId of the view that released UI mode.
+                if (raw->SetUIModeExitCallback) raw->SetUIModeExitCallback(&OnUIModeExit);
+                return raw;
+            }();
+            return api;
+        }
+
+        inline void ProbeExitedView(std::uint64_t a_view, bool a_announce) {
+            const auto* api = Api4();
+            if (!api || !api->GetViewInfo) return;
+
+            MAGELIGHT_API::ViewDesc desc{};
+            desc.size = sizeof(MAGELIGHT_API::ViewDesc);
+            const auto result = api->GetViewInfo(a_view, &desc);
+
+            if (result == MAGELIGHT_API::Result::Ok) {
+                g_exitedViewVisible.store(desc.startVisible, std::memory_order_relaxed);
+                if (a_announce) {
+                    logger::info("[WebUI] exit view={} name=\"{}\" visible={}", a_view,
+                                 desc.name ? desc.name : "?", desc.startVisible);
+                }
+                return;
+            }
+
+            g_exitedViewVisible.store(false, std::memory_order_relaxed);
+            if (!g_queryRefused.exchange(true)) {
+                logger::info("[WebUI] GetViewInfo(view={}) -> result {}; other mods' views are not readable, "
+                             "falling back to pause + debounce",
+                             a_view, static_cast<std::int32_t>(result));
+            }
+        }
+
+        // Refresh at most ten times a second, on the game thread: the host's view
+        // bookkeeping is not documented as render-thread safe.
+        inline bool ExitedViewStillVisible() {
+            const auto view = g_exitedView.load(std::memory_order_relaxed);
+            if (!view) return false;
+            if (g_queryRefused.load(std::memory_order_relaxed)) return false;
+
+            static auto lastQuery = std::chrono::steady_clock::now() - std::chrono::hours(1);
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastQuery > std::chrono::milliseconds(100) && !g_queryInFlight.exchange(true)) {
+                lastQuery = now;
+                auto* tasks = SKSE::GetTaskInterface();
+                if (tasks) {
+                    tasks->AddTask([]() {
+                        ProbeExitedView(g_exitedView.load(std::memory_order_relaxed), false);
+                        g_queryInFlight.store(false);
+                    });
+                } else {
+                    g_queryInFlight.store(false);
+                }
+            }
+            return g_exitedViewVisible.load(std::memory_order_relaxed);
+        }
 
         // major * 10000 + minor * 100 + patch; 0 when the version cannot be read.
         inline std::uint32_t ModuleFileVersion(const wchar_t* a_dll) {
@@ -116,6 +208,9 @@ namespace WebUIGate {
                 if (api && api->IsUIModeActive) {
                     logger::info("[WebUI] Magelight UI {} detected; overlays hide while a page holds UI mode",
                                  api->hostVersion ? api->hostVersion : "?");
+                    // Resolve v4 up front so the exit callback is registered before
+                    // the first page opens.
+                    Api4();
                     state = Probe::Ready;
                 } else {
                     api = nullptr;
@@ -133,20 +228,17 @@ namespace WebUIGate {
             return open;
         }
 
-        // The host pauses the world for a page (Magelight EnterUIModeEx's
-        // pauseGame, Prisma Focus's pauseGame), and an animation inside the page
-        // does not lift that pause. This is what keeps the gate shut while the
-        // page is on screen but has handed input back for a moment.
+        // Only meaningful for hosts that pause the world for a page: Skygwent's
+        // panel does not, so this rides along and covers other pages.
         inline bool GamePaused() {
             auto* ui = RE::UI::GetSingleton();
             return ui && ui->GameIsPaused();
         }
     }
 
-    // True while a Prisma UI / Magelight UI page is up: while either host reports
-    // input, while the game is paused for it, plus one debounce frame.
+    // True while a Prisma UI / Magelight UI page is up.
     inline bool IsPageOpen() {
-        static auto lastSignal = std::chrono::steady_clock::now() - std::chrono::hours(1);
+        static auto lastSignal = std::chrono::steady_clock::now();
         static bool latched = false;
 
         const auto now = std::chrono::steady_clock::now();
@@ -154,15 +246,22 @@ namespace WebUIGate {
         const bool paused = detail::GamePaused();
         if (signal) lastSignal = now;
 
-        const bool held = signal || paused || (now - lastSignal) < kDebounce;
+        // Input handed back but the page may still be drawn: ask the host.
+        const bool pageVisible = !signal && !paused && detail::ExitedViewStillVisible();
+        const bool capped = (now - lastSignal) > kHardCap;
+
+        const bool held = !capped && (signal || paused || pageVisible || (now - lastSignal) < kDebounce);
+
         if (held != latched) {
             latched = held;
             if (held) {
-                logger::info("[WebUI] overlay gate closed (signal={} paused={})", signal, paused);
+                logger::info("[WebUI] overlay gate closed (signal={} paused={} view={})", signal, paused,
+                             pageVisible);
             } else {
                 const auto heldFor =
                     std::chrono::duration_cast<std::chrono::milliseconds>(now - lastSignal).count();
                 logger::info("[WebUI] overlay gate released after {} ms of no signal", heldFor);
+                detail::g_exitedView.store(0, std::memory_order_relaxed);
             }
         }
         return held;

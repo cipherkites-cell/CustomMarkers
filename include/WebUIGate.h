@@ -1,27 +1,26 @@
 #pragma once
-// Optional compatibility: hide this mod's HUD overlays while a web UI host has
-// a page open.
+// Optional compatibility: keep this mod's HUD overlays off a web UI page.
 //
-// Prisma UI and Magelight UI draw their pages straight into the game's
-// swapchain with their own Present hook, so anything this mod draws can land on
-// top of the page. Neither host is a dependency: both APIs are resolved at
-// runtime through the factories they export, and a missing DLL simply reports
-// "no page open".
+// Prisma UI and Magelight UI draw their pages straight into the game's swapchain
+// with their own Present hook, so anything this mod draws can land on top of
+// them. Neither host is a dependency: both APIs are resolved at runtime through
+// the factories they export, and a missing DLL simply reports "no page".
 //
-// Neither host publishes "is any page on screen"; both only report input, and a
-// page routinely hands input back while its pixels stay up. Skygwent is the
-// worked example: uiMode drops for a few seconds between hands, the game never
-// pauses, and the parchment stays on screen under the radar.
-//
-// Magelight does let a third party read view state, though: GetViewInfo accepts
-// ids it does not own (verified in game: Ok, with name and visibility), and
-// ViewIds are small sequential integers. So the gate keeps an inventory of
-// visible *interactive* views (clickThrough == false); a HUD view belonging to
-// another mod is click-through and must not suppress the radar forever.
-//
-// Fallbacks, in order: the hosts' input signals, the game's pause state for
-// hosts that freeze the world, and a short debounce. A hard cap stops any of them
-// from hiding the radar indefinitely.
+// Why this does not simply ask the hosts:
+//  - Neither publishes "a page is on screen". They publish input focus, and a
+//    page hands focus back between interactions while its pixels stay up.
+//    Skygwent is the worked example: uiMode drops for a few seconds between
+//    hands, the world never pauses, and the parchment stays on screen.
+//  - Magelight does publish each view's box (anchor + x/y/w/h), its visibility
+//    and the display size, for views it does not own (verified in game). That is
+//    enough to answer the question that actually matters here: does any visible
+//    view cover the radar? So this gate uses geometry, not a timer and not a
+//    guess about intent.
+//  - GoldenSeptim's dice panel is the case that made this necessary: it is a
+//    click-through HUD view, 440x1000 at the top right, shown for a whole match.
+//    "Is an interactive page up?" answers no between hands; "is the radar
+//    covered?" answers yes, every time.
+//  - Prisma exposes no geometry at all, so it keeps the focus signal alone.
 
 #include <Windows.h>
 #include <winver.h>
@@ -33,6 +32,7 @@
 #include <RE/Skyrim.h>
 #include <SKSE/API.h>
 
+#include "GlanceBounds.h"
 #include "MagelightUI_API.h"
 #include "PrismaUI_API.h"
 
@@ -42,102 +42,150 @@
 
 namespace WebUIGate {
 
-    // Absorbs one frame of input hand-off noise between host and game.
-    inline constexpr auto kDebounce = std::chrono::milliseconds(200);
-
-    // Safety valve: nothing may hide the radar for longer than this without a
-    // live input signal, whatever a host claims about visibility.
-    inline constexpr auto kHardCap = std::chrono::seconds(20);
-
     // ViewIds observed in game are small sequential integers (21, 22, ...).
-    // GetViewInfo returns InvalidView for ids that do not exist, so scanning a
-    // bounded range is safe and cheap.
+    // GetViewInfo answers InvalidView for ids that do not exist, so a bounded
+    // scan is safe and cheap.
     inline constexpr std::uint64_t kProbeMaxId = 96;
+
+    // A view must not merely touch the radar edge to count: this absorbs the
+    // soft shadow and the page's own transparent margin.
+    inline constexpr float kCoverMargin = 0.01f;
 
     namespace detail {
 
         enum class Probe : std::uint8_t { Unknown, Ready, Disabled };
 
         // Game thread writes, render thread reads.
-        inline std::atomic<bool> g_panelVisible{ false };
+        inline std::atomic<bool> g_covered{ false };
         inline std::atomic<bool> g_scanInFlight{ false };
-        inline std::atomic<std::uint64_t> g_lastExitView{ 0 };
+        inline std::atomic<std::uint64_t> g_coverId{ 0 };
 
-        inline const MAGELIGHT_API::MagelightApi4* Api4();
+        inline const MAGELIGHT_API::MagelightApi4* Api4() {
+            static const auto* api = []() -> const MAGELIGHT_API::MagelightApi4* {
+                const auto* raw = reinterpret_cast<const MAGELIGHT_API::MagelightApi4*>(
+                    MAGELIGHT_API::RequestApiRaw(MAGELIGHT_API::kApiVersion4));
+                if (!raw || !raw->GetViewInfo || !raw->GetDisplaySize) {
+                    logger::info("[WebUI] Magelight v4 view query unavailable; coverage test off");
+                    return nullptr;
+                }
+                return raw;
+            }();
+            return api;
+        }
 
-        // Walks the id range and records whether any interactive page is drawn.
-        // a_log dumps every live view once, which doubles as the diagnostic for
-        // "what is actually on screen during the gap".
-        inline void ScanViews(bool a_log) {
+        // True when the view's box, in normalised screen space, overlaps the
+        // radar's box widened by kCoverMargin.
+        inline bool CoversRadar(const MAGELIGHT_API::ViewDesc& a_desc, int a_w, int a_h) {
+            const int rx0 = GlanceBounds::radarX0.load(std::memory_order_relaxed);
+            const int ry0 = GlanceBounds::radarY0.load(std::memory_order_relaxed);
+            const int rx1 = GlanceBounds::radarX1.load(std::memory_order_relaxed);
+            const int ry1 = GlanceBounds::radarY1.load(std::memory_order_relaxed);
+            const int fw = GlanceBounds::frameW.load(std::memory_order_relaxed);
+            const int fh = GlanceBounds::frameH.load(std::memory_order_relaxed);
+            if (rx1 <= rx0 || ry1 <= ry0 || fw <= 0 || fh <= 0 || a_w <= 0 || a_h <= 0) {
+                // The radar has not been drawn yet: nothing to compare against.
+                return false;
+            }
+
+            float x0 = 0.0f, y0 = 0.0f, x1 = 1.0f, y1 = 1.0f;
+            if (!a_desc.fullscreen) {
+                const float w = static_cast<float>(a_desc.w);
+                const float h = static_cast<float>(a_desc.h);
+                const float x = static_cast<float>(a_desc.x);
+                const float y = static_cast<float>(a_desc.y);
+                switch (a_desc.anchor) {
+                    case MAGELIGHT_API::Anchor::TopLeft:
+                        x0 = x;         y0 = y;         x1 = x + w;     y1 = y + h;
+                        break;
+                    case MAGELIGHT_API::Anchor::TopRight:
+                        x1 = static_cast<float>(a_w) - x;   x0 = x1 - w;    y0 = y;         y1 = y + h;
+                        break;
+                    case MAGELIGHT_API::Anchor::BottomLeft:
+                        x0 = x;         y1 = static_cast<float>(a_h) - y;   y0 = y1 - h;    x1 = x + w;
+                        break;
+                    default:   // BottomRight
+                        x1 = static_cast<float>(a_w) - x;   x0 = x1 - w;    y1 = static_cast<float>(a_h) - y;   y0 = y1 - h;
+                        break;
+                }
+                const float invW = 1.0f / static_cast<float>(a_w);
+                const float invH = 1.0f / static_cast<float>(a_h);
+                x0 *= invW; x1 *= invW; y0 *= invH; y1 *= invH;
+            }
+
+            const float nx0 = static_cast<float>(rx0) / static_cast<float>(fw) - kCoverMargin;
+            const float ny0 = static_cast<float>(ry0) / static_cast<float>(fh) - kCoverMargin;
+            const float nx1 = static_cast<float>(rx1) / static_cast<float>(fw) + kCoverMargin;
+            const float ny1 = static_cast<float>(ry1) / static_cast<float>(fh) + kCoverMargin;
+
+            return x0 < nx1 && x1 > nx0 && y0 < ny1 && y1 > ny0;
+        }
+
+        // Walks the id range and records whether a visible view covers the radar.
+        // a_dump lists every live view once, as the diagnostic for "what was on
+        // screen during the gap".
+        inline void ScanViews(bool a_dump) {
             const auto* api = Api4();
-            if (!api || !api->GetViewInfo) return;
+            if (!api) return;
 
-            bool anyPanel = false;
-            std::uint64_t newest = 0;
+            std::int32_t w = 0, h = 0;
+            api->GetDisplaySize(&w, &h);
+
+            bool covered = false;
+            std::uint64_t coverId = 0;
+            const char* coverName = nullptr;
 
             for (std::uint64_t id = 1; id <= kProbeMaxId; ++id) {
                 MAGELIGHT_API::ViewDesc desc{};
                 desc.size = sizeof(MAGELIGHT_API::ViewDesc);
                 if (api->GetViewInfo(id, &desc) != MAGELIGHT_API::Result::Ok) continue;
 
-                newest = id;
-                const bool holdsRadar = desc.startVisible && !desc.clickThrough;
-                anyPanel = anyPanel || holdsRadar;
+                const bool covers = desc.startVisible && CoversRadar(desc, w, h);
+                if (covers && !covered) {
+                    coverId = id;
+                    coverName = desc.name;
+                }
+                covered = covered || covers;
 
-                if (a_log) {
-                    logger::info("[WebUI] view {} \"{}\" visible={} clickThrough={} layer={}", id,
+                if (a_dump) {
+                    logger::info("[WebUI] view {} \"{}\" visible={} clickThrough={} layer={} box={},{} {}x{} coversRadar={}", id,
                                  desc.name ? desc.name : "?", desc.startVisible, desc.clickThrough,
-                                 static_cast<std::int32_t>(desc.layer));
+                                 static_cast<std::int32_t>(desc.layer), desc.x, desc.y, desc.w, desc.h, covers);
                 }
             }
 
-            g_panelVisible.store(anyPanel, std::memory_order_relaxed);
-            if (a_log) {
-                logger::info("[WebUI] view scan: newest id {} anyPanel={}", newest, anyPanel);
-            }
-        }
-
-        inline void OnUIModeExit(std::uint64_t a_view) {
-            g_lastExitView.store(a_view, std::memory_order_relaxed);
-            // The view that released input hides itself, but a sibling view is
-            // usually still up: rescan instead of trusting that one view.
-            static std::atomic<bool> dumped{ false };
-            ScanViews(!dumped.exchange(true));
-        }
-
-        inline const MAGELIGHT_API::MagelightApi4* Api4() {
-            static const auto* api = []() -> const MAGELIGHT_API::MagelightApi4* {
-                const auto* raw = reinterpret_cast<const MAGELIGHT_API::MagelightApi4*>(
-                    MAGELIGHT_API::RequestApiRaw(MAGELIGHT_API::kApiVersion4));
-                if (!raw) {
-                    logger::info("[WebUI] Magelight v4 API unavailable; view inventory off");
-                    return nullptr;
+            static bool wasCovered = false;
+            if (covered != wasCovered) {
+                wasCovered = covered;
+                if (covered) {
+                    logger::info("[WebUI] radar covered by view {} \"{}\"", coverId, coverName ? coverName : "?");
+                } else {
+                    logger::info("[WebUI] no view covers the radar");
                 }
-                // 0.9.1+ multicast: every registered plugin hears every UI-mode
-                // exit, with the ViewId that released it.
-                if (raw->SetUIModeExitCallback) raw->SetUIModeExitCallback(&OnUIModeExit);
-                return raw;
-            }();
-            return api;
+            }
+
+            g_covered.store(covered, std::memory_order_relaxed);
+            g_coverId.store(coverId, std::memory_order_relaxed);
         }
 
-        // Refresh at most four times a second, on the game thread: the host's
-        // view bookkeeping is not documented as render-thread safe.
-        inline bool AnyPanelVisible() {
+        // Refreshes off the render thread: the host's view bookkeeping is not
+        // documented as render-thread safe. Forced scans (page opened or closed)
+        // bypass the interval, since that is exactly the moment the answer
+        // changes.
+        inline void RequestScan(bool a_force) {
             static auto lastScan = std::chrono::steady_clock::now() - std::chrono::hours(1);
             const auto now = std::chrono::steady_clock::now();
-            if (now - lastScan > std::chrono::milliseconds(250) && !g_scanInFlight.exchange(true)) {
-                lastScan = now;
-                if (auto* tasks = SKSE::GetTaskInterface()) {
-                    tasks->AddTask([]() {
-                        ScanViews(false);
-                        g_scanInFlight.store(false);
-                    });
-                } else {
+            const bool due = a_force || (now - lastScan) >= std::chrono::milliseconds(250);
+            if (!due || g_scanInFlight.exchange(true)) return;
+
+            lastScan = now;
+            if (auto* tasks = SKSE::GetTaskInterface()) {
+                tasks->AddTask([]() {
+                    ScanViews(false);
                     g_scanInFlight.store(false);
-                }
+                });
+            } else {
+                g_scanInFlight.store(false);
             }
-            return g_panelVisible.load(std::memory_order_relaxed);
         }
 
         // major * 10000 + minor * 100 + patch; 0 when the version cannot be read.
@@ -171,7 +219,7 @@ namespace WebUIGate {
         // end of the vtable. Read the DLL version instead of trusting the header.
         inline constexpr std::uint32_t kPrismaFocusGateVersion = 10200;
 
-        inline bool PrismaUIPageOpen() {
+        inline bool PrismaPageOpen() {
             static Probe state = Probe::Unknown;
             static PRISMA_UI_API::IVPrismaUI1* api = nullptr;
 
@@ -202,7 +250,7 @@ namespace WebUIGate {
             return open;
         }
 
-        inline bool MagelightPageOpen() {
+        inline bool MagelightFocused() {
             static Probe state = Probe::Unknown;
             static const MAGELIGHT_API::MagelightApi1* api = nullptr;
 
@@ -211,8 +259,6 @@ namespace WebUIGate {
                 if (api && api->IsUIModeActive) {
                     logger::info("[WebUI] Magelight UI {} detected; overlays hide while a page holds UI mode",
                                  api->hostVersion ? api->hostVersion : "?");
-                    // Resolve v4 up front so the exit callback is registered before
-                    // the first page opens.
                     Api4();
                     state = Probe::Ready;
                 } else {
@@ -230,42 +276,36 @@ namespace WebUIGate {
             }
             return open;
         }
-
-        // Only meaningful for hosts that pause the world for a page: Skygwent's
-        // panel does not, so this rides along and covers other pages.
-        inline bool GamePaused() {
-            auto* ui = RE::UI::GetSingleton();
-            return ui && ui->GameIsPaused();
-        }
     }
 
-    // True while a Prisma UI / Magelight UI page is up.
+    // True while a web UI page is up: it either holds input focus, or a view it
+    // owns is drawn over the radar. Nothing here is time-based.
     inline bool IsPageOpen() {
-        static auto lastSignal = std::chrono::steady_clock::now();
-        static bool latched = false;
+        static bool wasFocused = false;
 
-        const auto now = std::chrono::steady_clock::now();
-        const bool signal = detail::PrismaUIPageOpen() || detail::MagelightPageOpen();
-        const bool paused = detail::GamePaused();
-        if (signal) lastSignal = now;
+        const bool focused = detail::PrismaPageOpen() || detail::MagelightFocused();
+        // A page opening or closing is when the answer changes: re-read the
+        // views right away instead of waiting for the interval.
+        detail::RequestScan(focused || wasFocused);
+        wasFocused = focused;
 
-        // Input handed back, but a page is still drawn.
-        const bool pageOnScreen = !signal && !paused && detail::AnyPanelVisible();
-        const bool capped = (now - lastSignal) > kHardCap;
+        const bool covered = detail::g_covered.load(std::memory_order_relaxed);
 
-        const bool held = !capped && (signal || paused || pageOnScreen || (now - lastSignal) < kDebounce);
-
-        if (held != latched) {
-            latched = held;
-            if (held) {
-                logger::info("[WebUI] overlay gate closed (signal={} paused={} onScreen={})", signal, paused,
-                             pageOnScreen);
-            } else {
-                const auto heldFor =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(now - lastSignal).count();
-                logger::info("[WebUI] overlay gate released after {} ms of no signal", heldFor);
+        // Diagnostics only: a permanent cover would hide the radar for good, so
+        // say so once, with the view's id, instead of failing silently.
+        static auto coveredSince = std::chrono::steady_clock::now();
+        static bool warned = false;
+        if (covered && !focused) {
+            if (!warned && std::chrono::steady_clock::now() - coveredSince > std::chrono::seconds(60)) {
+                warned = true;
+                logger::warn("[WebUI] view {} has covered the radar for 60 s; the radar stays hidden while it is visible",
+                             detail::g_coverId.load(std::memory_order_relaxed));
             }
+        } else {
+            coveredSince = std::chrono::steady_clock::now();
+            warned = false;
         }
-        return held;
+
+        return focused || covered;
     }
 }

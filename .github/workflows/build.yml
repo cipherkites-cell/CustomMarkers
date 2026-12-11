@@ -1,1 +1,96 @@
+name: build
 
+# Builds the SKSE plugin on GitHub's Windows runner. Workflow inputs let you
+# pick the CMake preset and the CommonLibSSE-NG tag without editing the file.
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: CMake preset to build
+        type: choice
+        options: [release, release-se, debug]
+        default: release
+      ng_ref:
+        description: CommonLibSSE-NG tag (7.x for this project)
+        default: v7.5.4
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PRESET: ${{ inputs.preset || 'release' }}
+  NG_REF: ${{ inputs.ng_ref || 'v7.5.4' }}
+  # Keep vcpkg's package cache inside the workspace so actions/cache can hold it.
+  VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-cache,readwrite
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          cmake --version
+          ninja --version
+          git --version
+
+      - name: Set up MSVC (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # CMakeLists.txt requires a NG checkout in the project root, extern/, or
+      # CommonLibSSEPath. 7.x is what this project targets; master is 20.x and
+      # has diverged, so the tag is pinned (override with the ng_ref input).
+      - name: Clone CommonLibSSE-NG ${{ env.NG_REF }}
+        run: git clone --depth 1 --branch $env:NG_REF https://github.com/alandtse/CommonLibSSE-NG.git
+
+      # CMakePresets.json points VCPKG_OVERLAY_TRIPLETS at ${sourceDir}/cmake,
+      # which is not tracked (git cannot store an empty folder). Create it so a
+      # missing overlay directory never fails the vcpkg run.
+      - name: Create triplet overlay directory
+        run: New-Item -ItemType Directory -Force cmake | Out-Null
+
+      - name: Set up vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+          C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          "VCPKG_ROOT=C:\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force C:\vcpkg-cache | Out-Null
+
+      - name: Restore vcpkg cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg\downloads
+            C:\vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Configure (${{ env.PRESET }})
+        run: cmake --preset $env:PRESET
+
+      - name: Build (${{ env.PRESET }})
+        run: cmake --build "build/$env:PRESET" --parallel
+
+      - name: List output
+        run: |
+          Get-ChildItem -Recurse "build/$env:PRESET" -Filter *.dll | Select-Object FullName, Length
+          Get-ChildItem -Recurse "pdb-archive" -Filter *.pdb -ErrorAction SilentlyContinue | Select-Object FullName, Length
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: CustomMarkers-${{ env.PRESET }}-${{ github.sha }}
+          path: |
+            build/${{ env.PRESET }}/**/CustomMarkers.dll
+            pdb-archive/**/*.pdb
+          if-no-files-found: error

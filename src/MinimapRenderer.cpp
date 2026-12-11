@@ -39,6 +39,7 @@ namespace {
 #include <unordered_set>
 #include "GlanceBounds.h"
 #include "PartySheetState.h"
+#include "WebUIGate.h"
 #include "FontManager.h"
 #include "UIScale.h"
 #include "ImGui/Renderer.h"
@@ -1222,6 +1223,7 @@ namespace {
 
 bool MinimapRenderer::CanOpenControllerInspect() {
     if (MenuUtils::ShouldBlockOverlay() || PartySheetState::ShouldHideOverlay() ||
+        WebUIGate::IsPageOpen() ||
         SettingsMenu::IsVisible()) {
         return false;
     }
@@ -1325,7 +1327,7 @@ MinimapRenderer::NavigationFrame MinimapRenderer::BuildFrame() {
 
 void MinimapRenderer::Draw() {
     MinimapSnapshotTransition::BeginFrame();
-    if (PartySheetState::ShouldHideOverlay()) {
+    if (PartySheetState::ShouldHideOverlay() || WebUIGate::IsPageOpen()) {
         _inspectShown.store(false);
         _interiorInspectShown.store(false);
         _inspectToggleActive.store(false);

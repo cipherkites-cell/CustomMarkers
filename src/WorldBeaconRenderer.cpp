@@ -7,6 +7,7 @@
 #include "MenuUtils.h"
 #include "BeastForm.h"
 #include "PartySheetState.h"
+#include "WebUIGate.h"
 #include "Settings.h"
 #include "TextureManager.h"
 #include "MapDrawHelpers.h"
@@ -487,7 +488,8 @@ void WorldBeaconRenderer::Draw() {
     }
 
     auto* ui = RE::UI::GetSingleton();
-    if (!ui || MenuUtils::ShouldBlockOverlay() || PartySheetState::ShouldHideOverlay()) {
+    if (!ui || MenuUtils::ShouldBlockOverlay() || PartySheetState::ShouldHideOverlay() ||
+        WebUIGate::IsPageOpen()) {
         // Snap, don't fade: fading out over a menu that opened instantly would
         // leave the beacon visible for the first frames of the menu.
         _beaconFade = 0.0f;

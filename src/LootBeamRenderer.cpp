@@ -8,6 +8,7 @@
 #include "MenuUtils.h"
 #include "BeastForm.h"
 #include "PartySheetState.h"
+#include "WebUIGate.h"
 #include "Settings.h"
 #include "TextureManager.h"
 #include "MapDrawHelpers.h"
@@ -996,7 +997,8 @@ void LootBeamRenderer::Draw() {
     if (!IsVisible()) return;
 
     auto* ui = RE::UI::GetSingleton();
-    if (!ui || MenuUtils::ShouldBlockOverlay() || PartySheetState::ShouldHideOverlay()) {
+    if (!ui || MenuUtils::ShouldBlockOverlay() || PartySheetState::ShouldHideOverlay() ||
+        WebUIGate::IsPageOpen()) {
         return;
     }
 

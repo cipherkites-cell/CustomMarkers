@@ -5,6 +5,7 @@
 #include "MenuUtils.h"
 #include "BeastForm.h"
 #include "PartySheetState.h"
+#include "WebUIGate.h"
 #include "LocalizationManager.h"
 #include "Settings.h"
 #include "SettingsMenu.h"
@@ -200,6 +201,7 @@ void LookPinRenderer::Draw() {
         !SettingsMenu::IsVisible() &&
         ui && !MenuUtils::ShouldBlockOverlay() &&
         !PartySheetState::ShouldHideOverlay() &&
+        !WebUIGate::IsPageOpen() &&
         !ui->GameIsPaused() &&
         !(Settings::GetSingleton()->hideInBeastForm && BeastForm::IsBeastForm()) &&
         player && cell && cam && cell->IsExteriorCell();

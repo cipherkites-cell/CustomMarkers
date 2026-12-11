@@ -8,18 +8,25 @@
 // runtime through the factories they export, and a missing DLL simply reports
 // "no page open".
 //
-// The signal each host gives is the one that means "the player is inside a
-// page", not "the host has a view":
-//   - Prisma UI: HasAnyActiveFocus(). A page that took input has focus; a
-//     permanent HUD view (never focused) does not, and must not hide the radar.
-//   - Magelight UI: IsUIModeActive(), the host's cross-surface mutex, held by
-//     the page the player is interacting with. A click-through HUD view never
-//     takes it.
+// Both hosts expose an *input* signal, not a visibility one:
+//   - Prisma UI: HasAnyActiveFocus(). Views are handled per id, and only the mod
+//     that created a view knows its id, so a third party cannot ask "is this one
+//     on screen".
+//   - Magelight UI: IsUIModeActive()/GetUIModeOwner(). Same shape: v4 can
+//     enumerate its own views, and its events go to the owning mod only.
+// So a page that animates (dealing cards, a scripted transition) releases the
+// signal while its pixels stay on screen. Rather than guess a duration, the gate
+// treats "the game is paused" as the page still being up: the host pauses the
+// world for the page, and an animation inside that page does not unpause it. The
+// short kDebounce exists only to absorb a single frame of input hand-off noise.
 
 #include <Windows.h>
 #include <winver.h>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+
+#include <RE/Skyrim.h>
 
 #include "MagelightUI_API.h"
 #include "PrismaUI_API.h"
@@ -29,6 +36,10 @@
 #endif
 
 namespace WebUIGate {
+
+    // Absorbs one frame of input hand-off noise between the host and the game.
+    // This is not the mechanism that keeps the gate shut during an animation.
+    inline constexpr auto kDebounce = std::chrono::milliseconds(200);
 
     namespace detail {
 
@@ -85,7 +96,15 @@ namespace WebUIGate {
                 // Still Unknown when the host is not loaded yet: retried next frame.
             }
 
-            return state == Probe::Ready && api->HasAnyActiveFocus();
+            if (state != Probe::Ready) return false;
+
+            static bool previous = false;
+            const bool open = api->HasAnyActiveFocus();
+            if (open != previous) {
+                previous = open;
+                logger::info("[WebUI] Prisma focus={}", open);
+            }
+            return open;
         }
 
         inline bool MagelightPageOpen() {
@@ -103,12 +122,49 @@ namespace WebUIGate {
                 }
             }
 
-            return state == Probe::Ready && api->IsUIModeActive();
+            if (state != Probe::Ready) return false;
+
+            static bool previous = false;
+            const bool open = api->IsUIModeActive();
+            if (open != previous) {
+                previous = open;
+                logger::info("[WebUI] Magelight uiMode={}", open);
+            }
+            return open;
+        }
+
+        // The host pauses the world for a page (Magelight EnterUIModeEx's
+        // pauseGame, Prisma Focus's pauseGame), and an animation inside the page
+        // does not lift that pause. This is what keeps the gate shut while the
+        // page is on screen but has handed input back for a moment.
+        inline bool GamePaused() {
+            auto* ui = RE::UI::GetSingleton();
+            return ui && ui->GameIsPaused();
         }
     }
 
-    // True while a Prisma UI or Magelight UI page is open and taking input.
+    // True while a Prisma UI / Magelight UI page is up: while either host reports
+    // input, while the game is paused for it, plus one debounce frame.
     inline bool IsPageOpen() {
-        return detail::PrismaUIPageOpen() || detail::MagelightPageOpen();
+        static auto lastSignal = std::chrono::steady_clock::now() - std::chrono::hours(1);
+        static bool latched = false;
+
+        const auto now = std::chrono::steady_clock::now();
+        const bool signal = detail::PrismaUIPageOpen() || detail::MagelightPageOpen();
+        const bool paused = detail::GamePaused();
+        if (signal) lastSignal = now;
+
+        const bool held = signal || paused || (now - lastSignal) < kDebounce;
+        if (held != latched) {
+            latched = held;
+            if (held) {
+                logger::info("[WebUI] overlay gate closed (signal={} paused={})", signal, paused);
+            } else {
+                const auto heldFor =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - lastSignal).count();
+                logger::info("[WebUI] overlay gate released after {} ms of no signal", heldFor);
+            }
+        }
+        return held;
     }
 }

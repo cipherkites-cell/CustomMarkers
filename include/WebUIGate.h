@@ -8,20 +8,20 @@
 // runtime through the factories they export, and a missing DLL simply reports
 // "no page open".
 //
-// Neither host publishes "is any page on screen"; both only report input. A page
-// may hand input back while its pixels stay up (Magelight's ExitUIMode drops the
-// mode WITHOUT hiding; Prisma's Unfocus does the same to a view), and the log
-// from Skygwent shows exactly that: uiMode flips off for a few seconds between
-// hands while the parchment stays on screen and the game never pauses.
+// Neither host publishes "is any page on screen"; both only report input, and a
+// page routinely hands input back while its pixels stay up. Skygwent is the
+// worked example: uiMode drops for a few seconds between hands, the game never
+// pauses, and the parchment stays on screen under the radar.
 //
-// So the gate uses three inputs, in order of precision:
-//   1. Cross-mod view visibility. Magelight 0.9.1+ multicasts its UI-mode exit
-//      callback, so we learn the ViewId of whichever mod released the mode, and
-//      v4's GetViewInfo reports that view's current visibility. This is the only
-//      signal that actually answers "is the page still drawn".
-//   2. Game paused. Covers hosts that pause the world for the page.
-//   3. A short debounce, so a single frame of input hand-off does not flash the
-//      radar. A hard cap stops any of the above from hiding it forever.
+// Magelight does let a third party read view state, though: GetViewInfo accepts
+// ids it does not own (verified in game: Ok, with name and visibility), and
+// ViewIds are small sequential integers. So the gate keeps an inventory of
+// visible *interactive* views (clickThrough == false); a HUD view belonging to
+// another mod is click-through and must not suppress the radar forever.
+//
+// Fallbacks, in order: the hosts' input signals, the game's pause state for
+// hosts that freeze the world, and a short debounce. A hard cap stops any of them
+// from hiding the radar indefinitely.
 
 #include <Windows.h>
 #include <winver.h>
@@ -49,27 +49,60 @@ namespace WebUIGate {
     // live input signal, whatever a host claims about visibility.
     inline constexpr auto kHardCap = std::chrono::seconds(20);
 
+    // ViewIds observed in game are small sequential integers (21, 22, ...).
+    // GetViewInfo returns InvalidView for ids that do not exist, so scanning a
+    // bounded range is safe and cheap.
+    inline constexpr std::uint64_t kProbeMaxId = 96;
+
     namespace detail {
 
         enum class Probe : std::uint8_t { Unknown, Ready, Disabled };
 
-        // ── Magelight cross-mod view visibility ──────────────────────────────
-        // Written from the game thread (exit callback, SKSE task), read from the
-        // render thread.
-        inline std::atomic<std::uint64_t> g_exitedView{ 0 };
-        inline std::atomic<bool> g_exitedViewVisible{ false };
-        inline std::atomic<bool> g_queryInFlight{ false };
-        inline std::atomic<bool> g_queryRefused{ false };
+        // Game thread writes, render thread reads.
+        inline std::atomic<bool> g_panelVisible{ false };
+        inline std::atomic<bool> g_scanInFlight{ false };
+        inline std::atomic<std::uint64_t> g_lastExitView{ 0 };
 
         inline const MAGELIGHT_API::MagelightApi4* Api4();
-        inline void ProbeExitedView(std::uint64_t a_view, bool a_announce);
+
+        // Walks the id range and records whether any interactive page is drawn.
+        // a_log dumps every live view once, which doubles as the diagnostic for
+        // "what is actually on screen during the gap".
+        inline void ScanViews(bool a_log) {
+            const auto* api = Api4();
+            if (!api || !api->GetViewInfo) return;
+
+            bool anyPanel = false;
+            std::uint64_t newest = 0;
+
+            for (std::uint64_t id = 1; id <= kProbeMaxId; ++id) {
+                MAGELIGHT_API::ViewDesc desc{};
+                desc.size = sizeof(MAGELIGHT_API::ViewDesc);
+                if (api->GetViewInfo(id, &desc) != MAGELIGHT_API::Result::Ok) continue;
+
+                newest = id;
+                const bool holdsRadar = desc.startVisible && !desc.clickThrough;
+                anyPanel = anyPanel || holdsRadar;
+
+                if (a_log) {
+                    logger::info("[WebUI] view {} \"{}\" visible={} clickThrough={} layer={}", id,
+                                 desc.name ? desc.name : "?", desc.startVisible, desc.clickThrough,
+                                 static_cast<std::int32_t>(desc.layer));
+                }
+            }
+
+            g_panelVisible.store(anyPanel, std::memory_order_relaxed);
+            if (a_log) {
+                logger::info("[WebUI] view scan: newest id {} anyPanel={}", newest, anyPanel);
+            }
+        }
 
         inline void OnUIModeExit(std::uint64_t a_view) {
-            g_exitedView.store(a_view, std::memory_order_relaxed);
-            g_exitedViewVisible.store(false, std::memory_order_relaxed);
-            // Called on the game thread: a free place to ask once, and log the
-            // answer, so a refusal is diagnosed instead of guessed at.
-            ProbeExitedView(a_view, true);
+            g_lastExitView.store(a_view, std::memory_order_relaxed);
+            // The view that released input hides itself, but a sibling view is
+            // usually still up: rescan instead of trusting that one view.
+            static std::atomic<bool> dumped{ false };
+            ScanViews(!dumped.exchange(true));
         }
 
         inline const MAGELIGHT_API::MagelightApi4* Api4() {
@@ -77,64 +110,34 @@ namespace WebUIGate {
                 const auto* raw = reinterpret_cast<const MAGELIGHT_API::MagelightApi4*>(
                     MAGELIGHT_API::RequestApiRaw(MAGELIGHT_API::kApiVersion4));
                 if (!raw) {
-                    logger::info("[WebUI] Magelight v4 API unavailable; cross-mod view visibility off");
+                    logger::info("[WebUI] Magelight v4 API unavailable; view inventory off");
                     return nullptr;
                 }
-                // 0.9.1+ multicast: every registered plugin hears every exit,
-                // with the ViewId of the view that released UI mode.
+                // 0.9.1+ multicast: every registered plugin hears every UI-mode
+                // exit, with the ViewId that released it.
                 if (raw->SetUIModeExitCallback) raw->SetUIModeExitCallback(&OnUIModeExit);
                 return raw;
             }();
             return api;
         }
 
-        inline void ProbeExitedView(std::uint64_t a_view, bool a_announce) {
-            const auto* api = Api4();
-            if (!api || !api->GetViewInfo) return;
-
-            MAGELIGHT_API::ViewDesc desc{};
-            desc.size = sizeof(MAGELIGHT_API::ViewDesc);
-            const auto result = api->GetViewInfo(a_view, &desc);
-
-            if (result == MAGELIGHT_API::Result::Ok) {
-                g_exitedViewVisible.store(desc.startVisible, std::memory_order_relaxed);
-                if (a_announce) {
-                    logger::info("[WebUI] exit view={} name=\"{}\" visible={}", a_view,
-                                 desc.name ? desc.name : "?", desc.startVisible);
-                }
-                return;
-            }
-
-            g_exitedViewVisible.store(false, std::memory_order_relaxed);
-            if (!g_queryRefused.exchange(true)) {
-                logger::info("[WebUI] GetViewInfo(view={}) -> result {}; other mods' views are not readable, "
-                             "falling back to pause + debounce",
-                             a_view, static_cast<std::int32_t>(result));
-            }
-        }
-
-        // Refresh at most ten times a second, on the game thread: the host's view
-        // bookkeeping is not documented as render-thread safe.
-        inline bool ExitedViewStillVisible() {
-            const auto view = g_exitedView.load(std::memory_order_relaxed);
-            if (!view) return false;
-            if (g_queryRefused.load(std::memory_order_relaxed)) return false;
-
-            static auto lastQuery = std::chrono::steady_clock::now() - std::chrono::hours(1);
+        // Refresh at most four times a second, on the game thread: the host's
+        // view bookkeeping is not documented as render-thread safe.
+        inline bool AnyPanelVisible() {
+            static auto lastScan = std::chrono::steady_clock::now() - std::chrono::hours(1);
             const auto now = std::chrono::steady_clock::now();
-            if (now - lastQuery > std::chrono::milliseconds(100) && !g_queryInFlight.exchange(true)) {
-                lastQuery = now;
-                auto* tasks = SKSE::GetTaskInterface();
-                if (tasks) {
+            if (now - lastScan > std::chrono::milliseconds(250) && !g_scanInFlight.exchange(true)) {
+                lastScan = now;
+                if (auto* tasks = SKSE::GetTaskInterface()) {
                     tasks->AddTask([]() {
-                        ProbeExitedView(g_exitedView.load(std::memory_order_relaxed), false);
-                        g_queryInFlight.store(false);
+                        ScanViews(false);
+                        g_scanInFlight.store(false);
                     });
                 } else {
-                    g_queryInFlight.store(false);
+                    g_scanInFlight.store(false);
                 }
             }
-            return g_exitedViewVisible.load(std::memory_order_relaxed);
+            return g_panelVisible.load(std::memory_order_relaxed);
         }
 
         // major * 10000 + minor * 100 + patch; 0 when the version cannot be read.
@@ -246,22 +249,21 @@ namespace WebUIGate {
         const bool paused = detail::GamePaused();
         if (signal) lastSignal = now;
 
-        // Input handed back but the page may still be drawn: ask the host.
-        const bool pageVisible = !signal && !paused && detail::ExitedViewStillVisible();
+        // Input handed back, but a page is still drawn.
+        const bool pageOnScreen = !signal && !paused && detail::AnyPanelVisible();
         const bool capped = (now - lastSignal) > kHardCap;
 
-        const bool held = !capped && (signal || paused || pageVisible || (now - lastSignal) < kDebounce);
+        const bool held = !capped && (signal || paused || pageOnScreen || (now - lastSignal) < kDebounce);
 
         if (held != latched) {
             latched = held;
             if (held) {
-                logger::info("[WebUI] overlay gate closed (signal={} paused={} view={})", signal, paused,
-                             pageVisible);
+                logger::info("[WebUI] overlay gate closed (signal={} paused={} onScreen={})", signal, paused,
+                             pageOnScreen);
             } else {
                 const auto heldFor =
                     std::chrono::duration_cast<std::chrono::milliseconds>(now - lastSignal).count();
                 logger::info("[WebUI] overlay gate released after {} ms of no signal", heldFor);
-                detail::g_exitedView.store(0, std::memory_order_relaxed);
             }
         }
         return held;
